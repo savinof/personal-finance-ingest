@@ -1,0 +1,184 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  personal-finance-tracker - Automated financial data processing system
+
+Globals:
+  Function:
+    Timeout: 600
+    MemorySize: 512
+    Environment:
+      Variables:
+        LOG_LEVEL: INFO
+    Layers:
+      - arn:aws:lambda:eu-central-1:336392948345:layer:AWSSDKPandas-Python312:16
+      - !Ref CommonUtilsLayer
+
+Resources:
+  # Common Utilities Layer
+  CommonUtilsLayer:
+    Type: AWS::Serverless::LayerVersion
+    Properties:
+      LayerName: personal-finance-utils
+      Description: Common utilities for Personal Finance Tracker
+      ContentUri: personal-finance-utils-layer.zip
+      CompatibleRuntimes:
+        - python3.12
+      RetentionPolicy: Retain
+
+  FinanceDataBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub '${AWS::StackName}-data-bucket'
+      NotificationConfiguration:
+        EventBridgeConfiguration:
+          EventBridgeEnabled: true
+        LambdaConfigurations:
+          - Event: s3:ObjectCreated:*
+            Function: !GetAtt EmailAttachmentExtractorFunction.Arn
+            Filter:
+              S3Key:
+                Rules:
+                  - Name: prefix
+                    Value: email/
+          - Event: s3:ObjectCreated:*
+            Function: !GetAtt ExcelConverterFunction.Arn
+            Filter:
+              S3Key:
+                Rules:
+                  - Name: prefix
+                    Value: excel/
+                  - Name: suffix
+                    Value: .xls
+          - Event: s3:ObjectCreated:*
+            Function: !GetAtt BankDataProcessorFunction.Arn
+            Filter:
+              S3Key:
+                Rules:
+                  - Name: prefix
+                    Value: csv/
+          - Event: s3:ObjectCreated:*
+            Function: !GetAtt TransactionFormatterFunction.Arn
+            Filter:
+              S3Key:
+                Rules:
+                  - Name: prefix
+                    Value: processed
+
+  ProcessingCheckpointTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub '${AWS::StackName}-processing-checkpoint'
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: source
+          AttributeType: S
+      KeySchema:
+        - AttributeName: source
+          KeyType: HASH
+
+  EmailAttachmentExtractorFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-email-extractor'
+      CodeUri: lambda/unpack_email/
+      Handler: app.lambda_handler
+      Runtime: python3.12
+      Architectures:
+        - x86_64
+      Policies:
+        - S3FullAccessPolicy:
+            BucketName: !Sub '${AWS::StackName}-data-bucket'
+
+  EmailAttachmentExtractorPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref EmailAttachmentExtractorFunction
+      Action: lambda:InvokeFunction
+      Principal: s3.amazonaws.com
+      SourceArn: !Sub 'arn:aws:s3:::${AWS::StackName}-data-bucket'
+      SourceAccount: !Ref AWS::AccountId
+      
+  ExcelConverterFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-excel-converter'
+      CodeUri: lambda/process_excel/
+      Handler: app.lambda_handler
+      Runtime: python3.12
+      Architectures:
+        - x86_64
+      Policies:
+        - S3FullAccessPolicy:
+            BucketName: !Sub '${AWS::StackName}-data-bucket'
+
+  ExcelConverterPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref ExcelConverterFunction
+      Action: lambda:InvokeFunction
+      Principal: s3.amazonaws.com
+      SourceArn: !Sub 'arn:aws:s3:::${AWS::StackName}-data-bucket'
+      SourceAccount: !Ref AWS::AccountId
+
+  BankDataProcessorFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-bank-processor'
+      CodeUri: lambda/process_bank/
+      Handler: app.lambda_handler
+      Runtime: python3.12
+      Environment:
+        Variables:
+          DYNAMODB_TABLE_NAME: !Ref ProcessingCheckpointTable
+      Architectures:
+        - x86_64
+      Policies:
+        - S3FullAccessPolicy:
+            BucketName: !Sub '${AWS::StackName}-data-bucket'
+        - DynamoDBCrudPolicy:
+            TableName: !Ref ProcessingCheckpointTable
+
+  BankDataProcessorPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref BankDataProcessorFunction
+      Action: lambda:InvokeFunction
+      Principal: s3.amazonaws.com
+      SourceArn: !Sub 'arn:aws:s3:::${AWS::StackName}-data-bucket'
+      SourceAccount: !Ref AWS::AccountId
+
+  TransactionFormatterFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-transaction-formatter'
+      CodeUri: lambda/process_transaction/
+      Handler: app.lambda_handler
+      Runtime: python3.12
+      Environment:
+        Variables:
+          DYNAMODB_TABLE_NAME: !Ref ProcessingCheckpointTable
+      Architectures:
+        - x86_64
+      Policies:
+        - S3FullAccessPolicy:
+            BucketName: !Sub '${AWS::StackName}-data-bucket'
+        - DynamoDBCrudPolicy:
+            TableName: !Ref ProcessingCheckpointTable
+
+  TransactionFormatterPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref TransactionFormatterFunction
+      Action: lambda:InvokeFunction
+      Principal: s3.amazonaws.com
+      SourceArn: !Sub 'arn:aws:s3:::${AWS::StackName}-data-bucket'
+      SourceAccount: !Ref AWS::AccountId
+
+Outputs:
+  FinanceDataBucketName:
+    Description: "Name of the S3 bucket storing financial data"
+    Value: !Ref FinanceDataBucket
+  ProcessingCheckpointTableName:
+    Description: "Name of the DynamoDB table tracking processing state"
+    Value: !Ref ProcessingCheckpointTable
